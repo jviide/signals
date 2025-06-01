@@ -10,30 +10,6 @@ const DISPOSED = 1 << 3;
 const HAS_ERROR = 1 << 4;
 const TRACKING = 1 << 5;
 
-// A linked list node used to track dependencies (sources) and dependents (targets).
-// Also used to remember the source's last version number that the target saw.
-type Node = {
-	// A source whose value the target depends on.
-	_source: Signal;
-	_prevSource?: Node;
-	_nextSource?: Node;
-
-	// A target that depends on the source and should be notified when the source changes.
-	_target: Computed | Effect;
-	_prevTarget?: Node;
-	_nextTarget?: Node;
-
-	// The version number of the source that target has last seen. We use version numbers
-	// instead of storing the source value, because source values can take arbitrary amount
-	// of memory, and computeds could hang on to them forever because they're lazily evaluated.
-	// Use the special value -1 to mark potentially unused but recyclable nodes.
-	_version: number;
-
-	// Used to remember & roll back the source's previous `._node` value when entering &
-	// exiting a new evaluation context.
-	_rollbackNode?: Node;
-};
-
 function startBatch() {
 	batchDepth++;
 }
@@ -132,84 +108,21 @@ let batchIteration = 0;
 // computed.peek()/computed.value calls when nothing has changed globally.
 let globalVersion = 0;
 
-function addDependency(signal: Signal): Node | undefined {
+function addDependency(signal: Signal): boolean {
 	if (evalContext === undefined) {
-		return undefined;
+		return false;
 	}
 
-	let node = signal._node;
-	if (node === undefined || node._target !== evalContext) {
-		/**
-		 * `signal` is a new dependency. Create a new dependency node, and set it
-		 * as the tail of the current context's dependency list. e.g:
-		 *
-		 * { A <-> B       }
-		 *         ↑     ↑
-		 *        tail  node (new)
-		 *               ↓
-		 * { A <-> B <-> C }
-		 *               ↑
-		 *              tail (evalContext._sources)
-		 */
-		node = {
-			_version: 0,
-			_source: signal,
-			_prevSource: evalContext._sources,
-			_nextSource: undefined,
-			_target: evalContext,
-			_prevTarget: undefined,
-			_nextTarget: undefined,
-			_rollbackNode: node,
-		};
-
-		if (evalContext._sources !== undefined) {
-			evalContext._sources._nextSource = node;
-		}
-		evalContext._sources = node;
-		signal._node = node;
-
-		// Subscribe to change notifications from this dependency if we're in an effect
-		// OR evaluating a computed signal that in turn has subscribers.
-		if (evalContext._flags & TRACKING) {
-			signal._subscribe(node);
-		}
-		return node;
-	} else if (node._version === -1) {
-		// `signal` is an existing dependency from a previous evaluation. Reuse it.
-		node._version = 0;
-
-		/**
-		 * If `node` is not already the current tail of the dependency list (i.e.
-		 * there is a next node in the list), then make the `node` the new tail. e.g:
-		 *
-		 * { A <-> B <-> C <-> D }
-		 *         ↑           ↑
-		 *        node   ┌─── tail (evalContext._sources)
-		 *         └─────│─────┐
-		 *               ↓     ↓
-		 * { A <-> C <-> D <-> B }
-		 *                     ↑
-		 *                    tail (evalContext._sources)
-		 */
-		if (node._nextSource !== undefined) {
-			node._nextSource._prevSource = node._prevSource;
-
-			if (node._prevSource !== undefined) {
-				node._prevSource._nextSource = node._nextSource;
-			}
-
-			node._prevSource = evalContext._sources;
-			node._nextSource = undefined;
-
-			evalContext._sources!._nextSource = node;
-			evalContext._sources = node;
-		}
-
-		// We can assume that the currently evaluated effect / computed signal is already
-		// subscribed to change notifications from `signal` if needed.
-		return node;
+	if (evalContext._sources?.has(signal)) {
+		return false;
 	}
-	return undefined;
+
+	evalContext._sources ??= new Map();
+	evalContext._sources.set(signal, signal._version);
+	if (evalContext._flags & TRACKING) {
+		signal._subscribe(evalContext);
+	}
+	return true;
 }
 
 /**
@@ -226,18 +139,11 @@ declare class Signal<T = any> {
 	/** @internal */
 	_value: unknown;
 
-	/**
-	 * @internal
-	 * Version numbers should always be >= 0, because the special value -1 is used
-	 * by Nodes to signify potentially unused but recyclable nodes.
-	 */
+	/** @internal */
 	_version: number;
 
 	/** @internal */
-	_node?: Node;
-
-	/** @internal */
-	_targets?: Node;
+	_targets?: Set<Computed | Effect>;
 
 	constructor(value?: T, options?: SignalOptions<T>);
 
@@ -245,10 +151,10 @@ declare class Signal<T = any> {
 	_refresh(): boolean;
 
 	/** @internal */
-	_subscribe(node: Node): void;
+	_subscribe(target: Computed | Effect): void;
 
 	/** @internal */
-	_unsubscribe(node: Node): void;
+	_unsubscribe(target: Computed | Effect): void;
 
 	/** @internal */
 	_watched?(this: Signal<T>): void;
@@ -288,7 +194,6 @@ export interface SignalOptions<T = any> {
 function Signal(this: Signal, value?: unknown, options?: SignalOptions) {
 	this._value = value;
 	this._version = 0;
-	this._node = undefined;
 	this._targets = undefined;
 	this._watched = options?.watched;
 	this._unwatched = options?.unwatched;
@@ -300,15 +205,12 @@ Signal.prototype._refresh = function () {
 	return true;
 };
 
-Signal.prototype._subscribe = function (node) {
-	const targets = this._targets;
-	if (targets !== node && node._prevTarget === undefined) {
-		node._nextTarget = targets;
-		this._targets = node;
+Signal.prototype._subscribe = function (target) {
+	if (!this._targets?.has(target)) {
+		this._targets ??= new Set();
+		this._targets.add(target);
 
-		if (targets !== undefined) {
-			targets._prevTarget = node;
-		} else {
+		if (this._targets.size === 1) {
 			untracked(() => {
 				this._watched?.call(this);
 			});
@@ -316,28 +218,13 @@ Signal.prototype._subscribe = function (node) {
 	}
 };
 
-Signal.prototype._unsubscribe = function (node) {
-	// Only run the unsubscribe step if the signal has any subscribers to begin with.
-	if (this._targets !== undefined) {
-		const prev = node._prevTarget;
-		const next = node._nextTarget;
-		if (prev !== undefined) {
-			prev._nextTarget = next;
-			node._prevTarget = undefined;
-		}
-
-		if (next !== undefined) {
-			next._prevTarget = prev;
-			node._nextTarget = undefined;
-		}
-
-		if (node === this._targets) {
-			this._targets = next;
-			if (next === undefined) {
-				untracked(() => {
-					this._unwatched?.call(this);
-				});
-			}
+Signal.prototype._unsubscribe = function (target) {
+	if (this._targets?.delete(target)) {
+		if (this._targets.size === 0) {
+			this._targets = undefined;
+			untracked(() => {
+				this._unwatched?.call(this);
+			});
 		}
 	}
 };
@@ -380,10 +267,7 @@ Signal.prototype.peek = function () {
 
 Object.defineProperty(Signal.prototype, "value", {
 	get(this: Signal) {
-		const node = addDependency(this);
-		if (node !== undefined) {
-			node._version = this._version;
-		}
+		addDependency(this);
 		return this._value;
 	},
 	set(this: Signal, value) {
@@ -396,14 +280,14 @@ Object.defineProperty(Signal.prototype, "value", {
 			this._version++;
 			globalVersion++;
 
+			if (this._targets === undefined) {
+				return;
+			}
+
 			/**@__INLINE__*/ startBatch();
 			try {
-				for (
-					let node = this._targets;
-					node !== undefined;
-					node = node._nextTarget
-				) {
-					node._target._notify();
+				for (const target of this._targets) {
+					target._notify();
 				}
 			} finally {
 				endBatch();
@@ -425,21 +309,21 @@ export function signal<T>(value?: T, options?: SignalOptions<T>): Signal<T> {
 }
 
 function needsToRecompute(target: Computed | Effect): boolean {
+	if (target._sources === undefined) {
+		return false;
+	}
+
 	// Check the dependencies for changed values. The dependency list is already
 	// in order of use. Therefore if multiple dependencies have changed values, only
 	// the first used dependency is re-evaluated at this point.
-	for (
-		let node = target._sources;
-		node !== undefined;
-		node = node._nextSource
-	) {
+	for (const [source, version] of target._sources) {
 		// If there's a new version of the dependency before or after refreshing,
 		// or the dependency has something blocking it from refreshing at all (e.g. a
 		// dependency cycle), then we need to recompute.
 		if (
-			node._source._version !== node._version ||
-			!node._source._refresh() ||
-			node._source._version !== node._version
+			source._version !== version ||
+			!source._refresh() ||
+			source._version !== version
 		) {
 			return true;
 		}
@@ -449,108 +333,47 @@ function needsToRecompute(target: Computed | Effect): boolean {
 	return false;
 }
 
-function prepareSources(target: Computed | Effect) {
-	/**
-	 * 1. Mark all current sources as re-usable nodes (version: -1)
-	 * 2. Set a rollback node if the current node is being used in a different context
-	 * 3. Point 'target._sources' to the tail of the doubly-linked list, e.g:
-	 *
-	 *    { undefined <- A <-> B <-> C -> undefined }
-	 *                   ↑           ↑
-	 *                   │           └──────┐
-	 * target._sources = A; (node is head)  │
-	 *                   ↓                  │
-	 * target._sources = C; (node is tail) ─┘
-	 */
-	for (
-		let node = target._sources;
-		node !== undefined;
-		node = node._nextSource
-	) {
-		const rollbackNode = node._source._node;
-		if (rollbackNode !== undefined) {
-			node._rollbackNode = rollbackNode;
-		}
-		node._source._node = node;
-		node._version = -1;
-
-		if (node._nextSource === undefined) {
-			target._sources = node;
-			break;
-		}
-	}
-}
-
-function cleanupSources(target: Computed | Effect) {
-	let node = target._sources;
-	let head = undefined;
-
-	/**
-	 * At this point 'target._sources' points to the tail of the doubly-linked list.
-	 * It contains all existing sources + new sources in order of use.
-	 * Iterate backwards until we find the head node while dropping old dependencies.
-	 */
-	while (node !== undefined) {
-		const prev = node._prevSource;
-
-		/**
-		 * The node was not re-used, unsubscribe from its change notifications and remove itself
-		 * from the doubly-linked list. e.g:
-		 *
-		 * { A <-> B <-> C }
-		 *         ↓
-		 *    { A <-> C }
-		 */
-		if (node._version === -1) {
-			node._source._unsubscribe(node);
-
-			if (prev !== undefined) {
-				prev._nextSource = node._nextSource;
-			}
-			if (node._nextSource !== undefined) {
-				node._nextSource._prevSource = prev;
-			}
-		} else {
-			/**
-			 * The new head is the last node seen which wasn't removed/unsubscribed
-			 * from the doubly-linked list. e.g:
-			 *
-			 * { A <-> B <-> C }
-			 *   ↑     ↑     ↑
-			 *   │     │     └ head = node
-			 *   │     └ head = node
-			 *   └ head = node
-			 */
-			head = node;
-		}
-
-		node._source._node = node._rollbackNode;
-		if (node._rollbackNode !== undefined) {
-			node._rollbackNode = undefined;
-		}
-
-		node = prev;
-	}
-
-	target._sources = head;
-}
+const GeneratorFunction = function* () {}.constructor;
 
 declare class Computed<T = any> extends Signal<T> {
-	_fn: () => T;
-	_sources?: Node;
+	_fn: GeneratorFunction;
+	_controller?: AbortController;
+	_sources?: Map<Signal, number>;
 	_globalVersion: number;
 	_flags: number;
 
 	constructor(fn: () => T, options?: SignalOptions<T>);
 
 	_notify(): void;
+	_recompute(signal: AbortSignal): void;
 	get value(): T;
+}
+
+function asGeneratorFunction(fn: () => unknown): GeneratorFunction {
+	if (fn instanceof GeneratorFunction) {
+		return fn as GeneratorFunction;
+	}
+
+	// eslint-disable-next-line require-yield
+	return function* () {
+		return fn();
+	} as GeneratorFunction;
+}
+
+function isPromiseish(value: unknown): boolean {
+	return Boolean(
+		value &&
+			typeof value === "object" &&
+			"then" in value &&
+			typeof value.then === "function"
+	);
 }
 
 function Computed(this: Computed, fn: () => unknown, options?: SignalOptions) {
 	Signal.call(this, undefined);
 
-	this._fn = fn;
+	this._fn = asGeneratorFunction(fn);
+	this._controller = undefined;
 	this._sources = undefined;
 	this._globalVersion = globalVersion - 1;
 	this._flags = OUTDATED;
@@ -559,6 +382,141 @@ function Computed(this: Computed, fn: () => unknown, options?: SignalOptions) {
 }
 
 Computed.prototype = new Signal() as Computed;
+
+Computed.prototype._recompute = async function (signal: AbortSignal) {
+	const generator = this._fn();
+
+	let next = { isError: false, value: undefined as unknown };
+	try {
+		let isAsync = false;
+
+		while (!signal.aborted) {
+			let result: IteratorResult<unknown, unknown>;
+
+			const prevContext = evalContext;
+			evalContext = this;
+			this._flags |= RUNNING;
+			try {
+				if (next.isError) {
+					result = generator.throw(next.value);
+				} else {
+					result = generator.next(next.value);
+				}
+			} finally {
+				evalContext = prevContext;
+				this._flags &= ~RUNNING;
+			}
+
+			if (result.done) {
+				let value = result.value;
+				if (isPromiseish(value)) {
+					isAsync = true;
+					value = await Promise.race([
+						result.value,
+						new Promise(resolve => {
+							signal.onabort = () => resolve(undefined);
+						}),
+					]);
+				}
+
+				if (!signal.aborted) {
+					if (
+						this._flags & HAS_ERROR ||
+						this._value !== value ||
+						this._version === 0
+					) {
+						this._value = value;
+						this._flags &= ~HAS_ERROR;
+						this._version++;
+
+						// Notify targets here only if the generator is executing
+						// asynchronously (i.e. it has awaited at least once). This
+						// avoid notification cycles when the generator is fully
+						// synchronous.
+						if (isAsync) {
+							batch(() => {
+								if (this._targets) {
+									for (const target of this._targets) {
+										target._notify();
+									}
+								}
+							});
+						}
+					}
+				}
+				return;
+			}
+
+			if (isPromiseish(result.value)) {
+				isAsync = true;
+				try {
+					const value = await Promise.race([
+						result.value,
+						new Promise(resolve => {
+							signal.onabort = () => resolve(undefined);
+						}),
+					]);
+					next = { isError: false, value };
+				} catch (err) {
+					next = { isError: true, value: err };
+				}
+			} else {
+				next = { isError: false, value: result.value };
+			}
+		}
+	} catch (err) {
+		if (!signal.aborted) {
+			this._value = err;
+			this._flags |= HAS_ERROR;
+			this._version++;
+
+			batch(() => {
+				if (this._targets) {
+					for (const target of this._targets) {
+						target._notify();
+					}
+				}
+			});
+		}
+		// FIXME: what should we do with these errors?
+		return;
+	}
+
+	try {
+		let firstIteration = true;
+		for (;;) {
+			let result: IteratorResult<unknown, unknown>;
+			if (firstIteration) {
+				result = generator.return(undefined);
+			} else if (next.isError) {
+				result = generator.throw(next.value);
+			} else {
+				result = generator.next(next.value);
+			}
+
+			if (result.done) {
+				return;
+			}
+
+			if (isPromiseish(result.value)) {
+				try {
+					const value = await result.value;
+
+					next = { isError: false, value };
+				} catch (err) {
+					next = { isError: true, value: err };
+				}
+			} else {
+				next = { isError: false, value: result.value };
+			}
+
+			firstIteration = false;
+		}
+	} catch (err) {
+		// FIXME: what should we do with these errors?
+		return;
+	}
+};
 
 Computed.prototype._refresh = function () {
 	this._flags &= ~NOTIFIED;
@@ -587,29 +545,17 @@ Computed.prototype._refresh = function () {
 		this._flags &= ~RUNNING;
 		return true;
 	}
-
-	const prevContext = evalContext;
-	try {
-		prepareSources(this);
-		evalContext = this;
-		const value = this._fn();
-		if (
-			this._flags & HAS_ERROR ||
-			this._value !== value ||
-			this._version === 0
-		) {
-			this._value = value;
-			this._flags &= ~HAS_ERROR;
-			this._version++;
-		}
-	} catch (err) {
-		this._value = err;
-		this._flags |= HAS_ERROR;
-		this._version++;
-	}
-	evalContext = prevContext;
-	cleanupSources(this);
 	this._flags &= ~RUNNING;
+
+	if (this._controller) {
+		this._controller.abort();
+	}
+	this._controller = new AbortController();
+	this._sources?.forEach((_, source) => {
+		source._unsubscribe(this);
+	});
+	this._sources = undefined;
+	this._recompute(this._controller.signal);
 	return true;
 };
 
@@ -619,12 +565,10 @@ Computed.prototype._subscribe = function (node) {
 
 		// A computed signal subscribes lazily to its dependencies when it
 		// gets its first subscriber.
-		for (
-			let node = this._sources;
-			node !== undefined;
-			node = node._nextSource
-		) {
-			node._source._subscribe(node);
+		if (this._sources !== undefined) {
+			for (const source of this._sources.keys()) {
+				source._subscribe(this);
+			}
 		}
 	}
 	Signal.prototype._subscribe.call(this, node);
@@ -640,12 +584,10 @@ Computed.prototype._unsubscribe = function (node) {
 		if (this._targets === undefined) {
 			this._flags &= ~TRACKING;
 
-			for (
-				let node = this._sources;
-				node !== undefined;
-				node = node._nextSource
-			) {
-				node._source._unsubscribe(node);
+			if (this._sources !== undefined) {
+				for (const source of this._sources.keys()) {
+					source._unsubscribe(this);
+				}
 			}
 		}
 	}
@@ -655,12 +597,10 @@ Computed.prototype._notify = function () {
 	if (!(this._flags & NOTIFIED)) {
 		this._flags |= OUTDATED | NOTIFIED;
 
-		for (
-			let node = this._targets;
-			node !== undefined;
-			node = node._nextTarget
-		) {
-			node._target._notify();
+		if (this._targets) {
+			for (const target of this._targets) {
+				target._notify();
+			}
 		}
 	}
 };
@@ -670,10 +610,10 @@ Object.defineProperty(Computed.prototype, "value", {
 		if (this._flags & RUNNING) {
 			throw new Error("Cycle detected");
 		}
-		const node = addDependency(this);
+		const newDependency = addDependency(this);
 		this._refresh();
-		if (node !== undefined) {
-			node._version = this._version;
+		if (newDependency) {
+			evalContext?._sources?.set(this, this._version);
 		}
 		if (this._flags & HAS_ERROR) {
 			throw this._value;
@@ -737,15 +677,13 @@ function cleanupEffect(effect: Effect) {
 }
 
 function disposeEffect(effect: Effect) {
-	for (
-		let node = effect._sources;
-		node !== undefined;
-		node = node._nextSource
-	) {
-		node._source._unsubscribe(node);
+	if (effect._sources) {
+		for (const source of effect._sources.keys()) {
+			source._unsubscribe(effect);
+		}
+		effect._sources = undefined;
 	}
 	effect._fn = undefined;
-	effect._sources = undefined;
 
 	cleanupEffect(effect);
 }
@@ -754,7 +692,6 @@ function endEffect(this: Effect, prevContext?: Computed | Effect) {
 	if (evalContext !== this) {
 		throw new Error("Out-of-order effect");
 	}
-	cleanupSources(this);
 	evalContext = prevContext;
 
 	this._flags &= ~RUNNING;
@@ -769,7 +706,7 @@ type EffectFn = () => void | (() => void);
 declare class Effect {
 	_fn?: EffectFn;
 	_cleanup?: () => void;
-	_sources?: Node;
+	_sources?: Map<Signal, number>;
 	_nextBatchedEffect?: Effect;
 	_flags: number;
 
@@ -811,7 +748,11 @@ Effect.prototype._start = function () {
 	this._flags |= RUNNING;
 	this._flags &= ~DISPOSED;
 	cleanupEffect(this);
-	prepareSources(this);
+
+	this._sources?.forEach((_, source) => {
+		source._unsubscribe(this);
+	});
+	this._sources = undefined;
 
 	/*@__INLINE__**/ startBatch();
 	const prevContext = evalContext;
