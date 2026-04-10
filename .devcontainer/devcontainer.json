@@ -33,5 +33,6 @@
       "extensions": ["oxc.oxc-vscode"]
     }
   },
+  "initializeCommand": "touch ~/hello-world",
   "postCreateCommand": "corepack install && pnpm install --frozen-lockfile"
 }
